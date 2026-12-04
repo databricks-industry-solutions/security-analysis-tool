@@ -2,10 +2,11 @@ name: security-analysis-tool
 display_name: "Security Analysis Tool"
 description: "Permissions analysis, secret scanning, and a security assistant for Databricks"
 
-config:
-  command:
-    - "python"
-    - "app.py"
+# Top-level, as Databricks Apps reads it. Without it the runtime starts the first
+# .py file in alphabetical order, which is account_auth.py, not app.py.
+command:
+  - "python"
+  - "app.py"
 
 # The app is configured from its in-app setup flow, not from deploy-time env.
 # Catalog/schema, warehouse, model and Genie space are read at runtime from the

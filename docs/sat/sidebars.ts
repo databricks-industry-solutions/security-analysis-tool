@@ -59,6 +59,7 @@ const sidebars = {
             'installation/terraform/gcp',
           ],
         },
+        'installation/secretless',
       ],
     },
     'upgrade',

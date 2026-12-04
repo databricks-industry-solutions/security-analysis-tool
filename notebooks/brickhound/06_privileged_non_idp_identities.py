@@ -122,6 +122,13 @@ def _sat_cred(key):
         return ""
 CLIENT_ID     = _sat_cred("client-id")
 CLIENT_SECRET = _sat_cred("client-secret")
+# With a Unity Catalog service credential stored, SAT signs in with no secret
+# (core/account_auth.py); the client secret is then not used.
+from core.account_auth import from_settings as _account_auth_from_settings
+ACCOUNT_AUTH = (_account_auth_from_settings(
+    cloud=cloud_type, account_host=ACCOUNTS_HOST, account_id=ACCOUNT_ID,
+    read=_sat_cred, proxies=json_.get("proxies", {}))
+    if _sat_cred("service-credential") else None)
 
 PRIVILEGED_NON_IDP_TABLE = f"{CATALOG}.{SCHEMA}.brickhound_privileged_non_idp"
 
@@ -166,19 +173,22 @@ class PrivilegedIdentityAuditor:
 
     def __init__(self, accounts_host: str, account_id: str, client_id: str,
                  client_secret: str, cloud_type: str,
-                 proxies: Optional[dict] = None) -> None:
+                 proxies: Optional[dict] = None, account_auth=None) -> None:
         self._accounts_host = accounts_host.rstrip("/")
         self._account_id    = account_id
         self._client_id     = client_id
         self._client_secret = client_secret
         self._cloud_type    = cloud_type
         self._proxies       = proxies or {}
+        self._account_auth  = account_auth  # service-credential sign-in, or None
         self._acct_token    = self._mint_account_token()
         self._acct_hdrs     = {"Authorization": f"Bearer {self._acct_token}"}
 
     # ── Token helpers ────────────────────────────────────────────────────────
 
     def _mint_account_token(self) -> str:
+        if self._account_auth is not None:
+            return self._account_auth.account_token()
         # Account-level scans need an Account ID and account-admin SP credentials;
         # fail with a clear message rather than a cryptic error in the auth call.
         if not self._account_id or not self._client_id or not self._client_secret:
@@ -453,6 +463,7 @@ auditor = PrivilegedIdentityAuditor(
     client_secret = CLIENT_SECRET,
     cloud_type    = cloud_type,
     proxies       = json_.get("proxies", {}),
+    account_auth  = ACCOUNT_AUTH,
 )
 print("✓ Auditor initialized")
 

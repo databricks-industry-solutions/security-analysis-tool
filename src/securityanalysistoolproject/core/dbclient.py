@@ -6,7 +6,9 @@ import requests
 from core.logging_utils import LoggingUtils
 from core import parser as pars
 import re
+import threading
 from enum import Enum
+from core.account_auth import AccountAuth, ServiceCredentialSettings
 
 urllib3.disable_warnings(category = urllib3.exceptions.InsecureRequestWarning)
 
@@ -14,6 +16,12 @@ LOGGR=None
 
 if LOGGR is None:
     LOGGR = LoggingUtils.get_logger()
+
+# Service-credential sign-ins, shared by every SatDBClient built for the same
+# account and service principal, so the cloud token is minted once per run rather
+# than once per workspace client.
+_SERVICE_CREDENTIAL_AUTHS = {}
+_SERVICE_CREDENTIAL_AUTHS_LOCK = threading.Lock()
 
 class PatternType(Enum):
     PATTERN_1 = 1  # dict with 1 list of dicts
@@ -80,12 +88,37 @@ class SatDBClient:
         # accept Databricks-issued OAuth tokens, so no Azure management URL,
         # subscription id, or tenant id is needed.
 
+        # With a Unity Catalog service credential stored (the 'service-credential'
+        # UC secret), SAT signs in with no OAuth secret; see core/account_auth.py.
+        self._account_auth = self._service_credential_auth(configs.get('service_credential', ''))
+
+    def _service_credential_auth(self, stored):
+        '''AccountAuth for the service-credential sign-in, or None for the OAuth secret.'''
+        stored = (stored or '').strip()
+        if not stored:
+            return None
+        key = (self._cloud_type, self._ACCTURL, self._account_id, self._client_id, stored)
+        with _SERVICE_CREDENTIAL_AUTHS_LOCK:
+            auth = _SERVICE_CREDENTIAL_AUTHS.get(key)
+            if auth is None:
+                auth = AccountAuth(cloud=self._cloud_type, account_host=self._ACCTURL,
+                                   account_id=self._account_id, client_id=self._client_id,
+                                   service_credential=ServiceCredentialSettings.parse(stored),
+                                   proxies=self._proxies)
+                _SERVICE_CREDENTIAL_AUTHS[key] = auth
+        return auth
+
 
     def _update_token_master(self,endpoint=None):
         '''update token master in http header'''
         '''endpoint passed for azure since some go to accounts and some to azure mgmt'''
         LOGGR.info("in _update_token_master")
         #self._url=self._raw_url
+        if self._account_auth is not None:
+            self._url = self._ACCTURL
+            self._token = self._account_auth.headers()
+            LOGGR.info('Master Account Token Updated (service credential)!')
+            return
         if(self._cloud_type == 'gcp'):
             self._url=self._ACCTURL
             oauth = self.getGCPTokenwithOAuth(True, self._client_id, self._client_secret)
@@ -117,6 +150,10 @@ class SatDBClient:
         #self._url=self._raw_url #accounts api uses a different url
         LOGGR.info("in _update_token")
         self._url=self._raw_url
+        if self._account_auth is not None:
+            self._token = self._account_auth.headers(self._raw_url)
+            LOGGR.info('Token Updated (service credential)!')
+            return
         if self._cloud_type == 'aws':
             oauth = self.getAWSTokenwithOAuth(False, self._client_id, self._client_secret)
             self._token = {

@@ -35,7 +35,8 @@
 # MAGIC **Required secrets:**
 # MAGIC - `account-console-id` - Your Databricks Account UUID
 # MAGIC - `client-id` - Service Principal Application ID
-# MAGIC - `client-secret` - Service Principal OAuth Secret
+# MAGIC - `client-secret` - Service Principal OAuth Secret, or
+# MAGIC - `service-credential` - the Unity Catalog service credential SAT signs in with, with no secret
 # MAGIC
 # MAGIC ### For Single Workspace Collection
 # MAGIC If no SP credentials are configured, collection will only run on the current workspace using the notebook user's permissions.
@@ -362,8 +363,13 @@ SP_CREDENTIALS = {
     'account_id': None,
     'client_id': None,
     'client_secret': None,
+    'service_credential': None,
     'account_host': None,
 }
+# Signs the account service principal in to the account and workspace APIs, with
+# the OAuth secret or with a Unity Catalog service credential (no secret). Set
+# below once the credentials are loaded; None means current workspace only.
+ACCOUNT_AUTH = None
 MULTI_WORKSPACE_MODE = False
 
 # Determine account host based on current workspace URL
@@ -446,12 +452,23 @@ try:
 
     SP_CREDENTIALS['client_id'] = _bh_cred("client-id")
     SP_CREDENTIALS['client_secret'] = _bh_cred("client-secret")
+    SP_CREDENTIALS['service_credential'] = _bh_cred("service-credential")
 
-    if SP_CREDENTIALS['account_id'] and SP_CREDENTIALS['client_id'] and SP_CREDENTIALS['client_secret']:
+    from core.account_auth import from_settings as _account_auth_from_settings
+    ACCOUNT_AUTH = _account_auth_from_settings(
+        cloud=cloud_type,
+        account_host=SP_CREDENTIALS['account_host'],
+        account_id=SP_CREDENTIALS['account_id'],
+        read=lambda key: SP_CREDENTIALS.get(key.replace('-', '_')),
+        proxies=(json_.get("proxies") or {}) if 'json_' in globals() else {},
+    )
+
+    if ACCOUNT_AUTH is not None:
         print(f"   ✓ Loaded Service Principal credentials")
         print(f"   Account ID: {SP_CREDENTIALS['account_id'][:8]}...")
         print(f"   Client ID: {SP_CREDENTIALS['client_id'][:8]}...")
         print(f"   Account Host: {SP_CREDENTIALS['account_host']}")
+        print(f"   Sign-in: {ACCOUNT_AUTH.method}")
 
         # Resource scope follows the scan_scope the app passed, not the compute
         # type. "all" iterates every workspace the SP can reach (needs the SP added
@@ -478,6 +495,7 @@ except Exception as e:
     print(f"   ⚠ Could not load SP credentials: {e}")
     print(f"   → Will collect from CURRENT WORKSPACE ONLY")
     MULTI_WORKSPACE_MODE = False
+    ACCOUNT_AUTH = None
 
 # ============================================================================
 # INITIALIZE CLIENTS
@@ -497,11 +515,7 @@ WORKSPACE_COLLECTION_STATUS = {}  # {workspace_id: {'name': str, 'status': 'succ
 # independently of MULTI_WORKSPACE_MODE -- which still gates the per-workspace
 # RESOURCE iteration that serverless can't do. This is what surfaces Account Admin
 # and Metastore Admin even in single-workspace/serverless mode.
-ACCOUNT_MODE = bool(
-    SP_CREDENTIALS.get('client_id')
-    and SP_CREDENTIALS.get('client_secret')
-    and SP_CREDENTIALS.get('account_id')
-)
+ACCOUNT_MODE = ACCOUNT_AUTH is not None
 
 # Initialize AccountClient if we have SP credentials
 if ACCOUNT_MODE:
@@ -515,7 +529,14 @@ if ACCOUNT_MODE:
     import requests
     http_test_error = None
 
-    if cloud_type != 'azure':
+    if ACCOUNT_AUTH.method != 'oauth-secret':
+        try:
+            # Mint the account token through the service credential first: the
+            # error names the step and the trust that refused it.
+            ACCOUNT_AUTH.account_token()
+        except Exception as auth_err:
+            http_test_error = str(auth_err)
+    elif cloud_type != 'azure':
         try:
             # Try to get OAuth token first - this will reveal IP ACL issues
             token_url = f"{SP_CREDENTIALS['account_host']}/oidc/accounts/{SP_CREDENTIALS['account_id']}/v1/token"
@@ -536,17 +557,9 @@ if ACCOUNT_MODE:
             http_test_error = f"HTTP Request Error: {str(req_err)}"
 
     try:
-        # All clouds authenticate with Databricks OAuth (M2M). The Databricks
-        # account API accepts Databricks-issued tokens on Azure too, so there is no
-        # Microsoft Entra / MSAL step and no tenant id -- the service principal just
-        # needs a Databricks OAuth secret.
-        account_client = AccountClient(
-            host=SP_CREDENTIALS['account_host'],
-            account_id=SP_CREDENTIALS['account_id'],
-            client_id=SP_CREDENTIALS['client_id'],
-            client_secret=SP_CREDENTIALS['client_secret'],
-            auth_type="oauth-m2m"
-        )
+        # With an OAuth secret this is the same oauth-m2m AccountClient as before.
+        # With a service credential the client signs with tokens from it, no secret.
+        account_client = ACCOUNT_AUTH.account_client()
 
         # Test connection and get list of workspaces
         workspaces_list = list(account_client.workspaces.list())
@@ -624,6 +637,9 @@ if ACCOUNT_MODE:
             print("")
             print("   📚 Documentation:")
             print("   • https://docs.databricks.com/aws/en/security/network/front-end/ip-access-list-account")
+        elif ACCOUNT_AUTH.method != 'oauth-secret' and http_test_error:
+            print("   • The service credential sign-in failed at the step named above")
+            print("   • Fix that trust, then re-run (Settings → Account credentials verifies it)")
         elif "401" in full_error or "unauthorized" in full_error:
             print("   • The Service Principal credentials are invalid")
             print("   • Check sp-client-id and sp-client-secret in your secrets scope")
@@ -643,7 +659,8 @@ if ACCOUNT_MODE:
         print(f"\n   Required secrets in scope '{secrets_scope}':")
         print("   • account-console-id: Your Databricks Account UUID")
         print("   • client-id: Service Principal Application ID")
-        print("   • client-secret: Service Principal Databricks OAuth Secret")
+        print("   • client-secret: Service Principal Databricks OAuth Secret,")
+        print("     or service-credential: the Unity Catalog service credential (no secret)")
         print(f"\n" + "="*80)
         print("⛔ EXITING: Cannot proceed without Accounts Console access")
         print("   Please fix the configuration and re-run this notebook.")
@@ -689,13 +706,9 @@ if MULTI_WORKSPACE_MODE and workspaces_to_collect:
             ws_cloud_type = 'aws'
 
         try:
-            # Databricks OAuth (M2M) for every cloud, including Azure.
-            test_client = WorkspaceClient(
-                host=ws_host,
-                client_id=SP_CREDENTIALS['client_id'],
-                client_secret=SP_CREDENTIALS['client_secret'],
-                auth_type="oauth-m2m"
-            )
+            # The account service principal, signed in with its OAuth secret or
+            # through the service credential.
+            test_client = ACCOUNT_AUTH.workspace_client(ws_host)
 
             # Simple API call to verify connectivity
             test_client.current_user.me()
@@ -842,13 +855,9 @@ def get_workspace_client(workspace):
         ws_cloud_type = 'aws'
 
     try:
-        # Databricks OAuth (M2M) for every cloud, including Azure.
-        ws_client = WorkspaceClient(
-            host=ws_host,
-            client_id=SP_CREDENTIALS['client_id'],
-            client_secret=SP_CREDENTIALS['client_secret'],
-            auth_type="oauth-m2m"
-        )
+        # The account service principal, signed in with its OAuth secret or
+        # through the service credential.
+        ws_client = ACCOUNT_AUTH.workspace_client(ws_host)
 
         return ws_client
     except Exception as e:
@@ -1385,15 +1394,9 @@ for ws_idx, ws in enumerate(ws_iteration_list):
                 # account-admin SP to read memberships; otherwise fall back to the
                 # default client (members will be empty for a non-admin caller).
                 member_client = ws_client
-                if SP_CREDENTIALS.get('client_id') and SP_CREDENTIALS.get('client_secret'):
+                if ACCOUNT_AUTH is not None:
                     try:
-                        from databricks.sdk import WorkspaceClient as _MemberClient
-                        member_client = _MemberClient(
-                            host=ws_client.config.host,
-                            client_id=SP_CREDENTIALS['client_id'],
-                            client_secret=SP_CREDENTIALS['client_secret'],
-                            auth_type='oauth-m2m',
-                        )
+                        member_client = ACCOUNT_AUTH.workspace_client(ws_client.config.host)
                     except Exception as e:
                         print(f"    Could not build account-SP client for memberships ({e}); using default client")
                         member_client = ws_client

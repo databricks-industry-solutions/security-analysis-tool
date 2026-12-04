@@ -88,6 +88,8 @@ json_.update({
     "token": "dapijedi",
     "client_id": _sat_cred("client-id"),
     "client_secret": _sat_cred(json_.get("client_secret_key", "client-secret")),
+    # Set when SAT signs in through a Unity Catalog service credential (no secret).
+    "service_credential": _sat_cred("service-credential"),
     "mastername": " ",
     "masterpwd": " ",
 })

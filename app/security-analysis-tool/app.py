@@ -4315,6 +4315,8 @@ def get_main_html():
                             <div class="help-faq-body">The app's own SP runs the jobs: it needs <code>CAN USE</code> on the warehouse and owns the results schema. Account-wide data uses an account-credential SP with the <strong>Account admin</strong> role. Multi-workspace resource scanning needs the SP added as a <strong>workspace admin</strong> on each workspace. Optional: <code>SELECT</code> on <code>system.access</code> for activity-based reports.</div></details>
                         <details><summary>How do I rotate or update the service principal secret?</summary>
                             <div class="help-faq-body">Create a new OAuth secret for the service principal in the account console, then in SAT open <strong>Settings → Account credentials</strong>, paste the client ID + new secret, and click <strong>Update credentials</strong> (they're verified before being stored as Unity Catalog secrets). The collection jobs read the secret at run time, so the next run uses it automatically — <strong>no need to redeploy or re-provision</strong>. Old secrets can then be revoked in the console.</div></details>
+                        <details><summary>Can SAT sign in without a client secret?</summary>
+                            <div class="help-faq-body">Yes, on Azure and GCP. In <strong>Settings → Account credentials</strong>, choose <strong>Unity Catalog service credential (no secret)</strong> and enter the service principal's client ID and the service credential's name (on GCP, also the service account SAT mints ID tokens for). The app's service principal needs <code>ACCESS</code> on the service credential. SAT then gets a short-lived cloud token from it on every run, and the stored OAuth secret is deleted. The one-time trust setup per cloud is in the SAT documentation.</div></details>
                         <details><summary>How do I change which service principal SAT uses?</summary>
                             <div class="help-faq-body">For account-wide data, enter a different service principal's client ID + secret in <strong>Settings → Account credentials</strong> (or Re-run setup) — make sure that SP holds the <strong>Account admin</strong> role, and for multi-workspace that it's a workspace admin on each workspace. The identity that <em>runs the app and its jobs</em> (the app's own service principal) is set at the Databricks App level in the Apps UI, not inside SAT; changing it there and redeploying is only needed if you want a different runtime identity.</div></details>
                         <details><summary>How do I upgrade SAT to a new version?</summary>
@@ -5523,7 +5525,8 @@ def get_main_html():
                         account_id: status.account_id,
                         scan_scope: status.scan_scope,
                         job_compute: status.job_compute,
-                        collect_notebooks: status.collect_notebooks }
+                        collect_notebooks: status.collect_notebooks,
+                        auth_method: status.auth_method }
                     : {};
                 renderSetupForm(opts);
             } catch (e) {
@@ -5639,7 +5642,7 @@ def get_main_html():
                     <summary><svg class="setup-guide-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>Setup &amp; access guide — identities, permissions, and scope</summary>
                     <div class="setup-guide-body">
                         <h4>Two identities</h4>
-                        SAT runs everything as the <strong>app's service principal</strong> (the app's own identity; its jobs run as this principal). For account-wide data it also uses <strong>account API credentials</strong> — a service principal's OAuth client ID + secret, holding the Account admin role. That can be the app's own service principal, or <em>any other</em> service principal you grant Account admin — whichever you enter below is what's used.
+                        SAT runs everything as the <strong>app's service principal</strong> (the app's own identity; its jobs run as this principal). For account-wide data it also uses <strong>account API credentials</strong> — a service principal's OAuth client ID + secret, holding the Account admin role. That can be the app's own service principal, or <em>any other</em> service principal you grant Account admin — whichever you enter below is what's used. On Azure and GCP, that service principal can sign in through a <strong>Unity Catalog service credential</strong> instead, with no secret stored.
 
                         <h4>Choose what you need</h4>
                         <ul>
@@ -5694,11 +5697,13 @@ def get_main_html():
                         <input class="field-input" id="setup-account-id" type="text" autocomplete="off" placeholder="Account console UUID" value="${escapeHtml(cur.account_id || '')}">
                         <span class="field-help">Required for all account-wide data: Account/Workspace/Metastore Admin detection, account users &amp; groups, High Privilege, Shared to All Users, Privileged Non-IdP, and Denylist. Without it, SAT reports on this workspace only. Find it in the account console.</span>
                     </div>
+                    ${authMethodField('setup', opts.service_credential_available, cur.auth_method)}
                     <div class="field">
                         <span class="field-label">Client ID</span>
                         <input class="field-input" id="setup-client-id" type="text" autocomplete="off" placeholder="Service principal application ID">
                         <span class="field-help">${escapeHtml(credHelp)}</span>
                     </div>
+                    <div id="setup-secret-fields"${cur.auth_method === 'service-credential' ? ' hidden' : ''}>
                     <div class="field">
                         <span class="field-label">Client secret</span>
                         <div class="input-group">
@@ -5709,6 +5714,8 @@ def get_main_html():
                         </div>
                         <span class="field-help">Verified before it's stored.</span>
                     </div>
+                    </div>
+                    ${serviceCredentialFields('setup', opts.cloud, cur.auth_method === 'service-credential', {})}
                 </div>
 
                 <div class="setup-group">
@@ -5752,6 +5759,69 @@ def get_main_html():
             f.type = f.type === 'password' ? 'text' : 'password';
         }
 
+        // Sign-in method picker, shared by setup and Settings. The service
+        // credential option is offered only where it works (Azure and GCP).
+        function authMethodField(prefix, available, current) {
+            if (!available) return '';
+            const sc = current === 'service-credential';
+            return `
+                <div class="field">
+                    <span class="field-label">Sign in with</span>
+                    <select class="field-input" id="${prefix}-auth-method" onchange="authMethodChanged('${prefix}')">
+                        <option value="oauth-secret"${sc ? '' : ' selected'}>OAuth secret</option>
+                        <option value="service-credential"${sc ? ' selected' : ''}>Unity Catalog service credential (no secret)</option>
+                    </select>
+                    <span class="field-help">A service credential gives SAT a short-lived cloud token instead of a stored OAuth secret. It needs a one-time trust setup; see the SAT documentation.</span>
+                </div>`;
+        }
+
+        function serviceCredentialFields(prefix, cloud, shown, values) {
+            values = values || {};
+            const gcp = cloud === 'gcp';
+            const field = (id, label, placeholder, help, value) => `
+                <div class="field">
+                    <span class="field-label">${escapeHtml(label)}</span>
+                    <input class="field-input" id="${prefix}-${id}" type="text" autocomplete="off"
+                           placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(value || '')}">
+                    <span class="field-help">${help}</span>
+                </div>`;
+            return `
+                <div id="${prefix}-sc-fields"${shown ? '' : ' hidden'}>
+                    ${field('sc-name', 'Service credential', 'Name of the Unity Catalog service credential',
+                        'The app service principal needs <code>ACCESS</code> on it. Verified before it is stored.', values.name)}
+                    ${gcp ? field('sc-sa', 'ID token service account', 'sat-id@my-project.iam.gserviceaccount.com',
+                        'A Google service account you own, with no roles. The service credential mints ID tokens for it.', values.id_token_service_account) : ''}
+                    ${field('sc-tenant', 'Microsoft Entra tenant ID (optional)', 'Tenant ID',
+                        'Sign in as a Microsoft Entra ID app registration that trusts the service credential. The client ID is then its application ID.', values.entra_tenant_id)}
+                    ${gcp ? field('sc-entra-app', 'Entra application ID (optional)', 'Application ID',
+                        'The app registration, when its application ID differs from the client ID: a Databricks-managed service principal whose federation policy trusts it.', values.entra_client_id) : ''}
+                    ${gcp ? field('sc-audience', 'Entra audience (optional)', 'Application ID',
+                        'Only for an account-wide federation policy that trusts Microsoft Entra ID: the audience it expects. Leave empty for a policy on the service principal.', values.entra_audience) : ''}
+                </div>`;
+        }
+
+        function authMethodChanged(prefix) {
+            const select = document.getElementById(prefix + '-auth-method');
+            const sc = !!select && select.value === 'service-credential';
+            const secret = document.getElementById(prefix + '-secret-fields');
+            const fields = document.getElementById(prefix + '-sc-fields');
+            if (secret) secret.hidden = sc;
+            if (fields) fields.hidden = !sc;
+        }
+
+        function authPayload(prefix) {
+            const select = document.getElementById(prefix + '-auth-method');
+            if (!select || select.value !== 'service-credential') return { method: 'oauth-secret' };
+            return {
+                method: 'service-credential',
+                service_credential: fieldValue(prefix + '-sc-name'),
+                id_token_service_account: fieldValue(prefix + '-sc-sa'),
+                entra_tenant_id: fieldValue(prefix + '-sc-tenant'),
+                entra_client_id: fieldValue(prefix + '-sc-entra-app'),
+                entra_audience: fieldValue(prefix + '-sc-audience'),
+            };
+        }
+
         function fieldValue(id) {
             const el = document.getElementById(id);
             return el ? el.value.trim() : '';
@@ -5762,13 +5832,20 @@ def get_main_html():
             const btn = document.getElementById('setup-submit');
             const originalLabel = btn.textContent;
             err.textContent = '';
+            const auth = authPayload('setup');
             const payload = {
                 catalog: fieldValue('setup-catalog'),
                 schema: fieldValue('setup-schema'),
                 warehouse_id: fieldValue('setup-warehouse'),
                 account_id: fieldValue('setup-account-id'),
                 client_id: fieldValue('setup-client-id'),
-                client_secret: fieldValue('setup-client-secret'),
+                client_secret: auth.method === 'service-credential' ? '' : fieldValue('setup-client-secret'),
+                auth_method: auth.method,
+                service_credential: auth.service_credential || '',
+                id_token_service_account: auth.id_token_service_account || '',
+                entra_tenant_id: auth.entra_tenant_id || '',
+                entra_client_id: auth.entra_client_id || '',
+                entra_audience: auth.entra_audience || '',
                 scan_scope: fieldValue('setup-scan-scope') || 'current',
                 job_compute: fieldValue('setup-job-compute') || 'serverless',
                 collect_notebooks: !!(document.getElementById('setup-collect-notebooks') || {}).checked,
@@ -8828,7 +8905,7 @@ def get_main_html():
             const spaces = choices.genie_spaces || [];
             const creds = settingsState.credentials || {};
             const present = creds.present || {};
-            const bothSet = present.client_id && present.client_secret;
+            const credsSet = present.client_id && (present.client_secret || present.service_credential);
             const jobs = cfg.jobs || {};
             const jobKeys = Object.keys(jobs);
             const connected = jobKeys.filter(k => jobs[k].connected);
@@ -8862,7 +8939,7 @@ def get_main_html():
                         <input id="set-filtering" type="checkbox" ${cfg.sp_fallback_allowed ? '' : 'checked'}
                                onchange="markSettingDirty('per_user_filtering', this.checked)">
                     </label>`,
-                credentials: credentialsMarkup(creds, bothSet),
+                credentials: credentialsMarkup(creds, credsSet),
                 jobs: `<button type="button" class="settings-jobs-link" onclick="gotoCollection()" title="Open Data Collection">
                     ${jobKeys.map(k => `
                     <div class="job-row">
@@ -8882,7 +8959,7 @@ def get_main_html():
                         ? (reqRequiredFail ? `${reqRequiredFail} to fix`
                             : (reqOptionalFail ? `${reqOptionalFail} optional` : 'All set'))
                         : ''),
-                credentials: bothSet ? 'Set' : 'Not set',
+                credentials: credsSet ? (creds.method === 'service-credential' ? 'Set, no secret' : 'Set') : 'Not set',
                 jobs: `${connected.length} of ${jobKeys.length}`,
             };
 
@@ -8923,7 +9000,7 @@ def get_main_html():
             document.getElementById('settings-body').innerHTML = html;
         }
 
-        function credentialsMarkup(creds, bothSet) {
+        function credentialsMarkup(creds, credsSet) {
             if (creds.writable === false) {
                 return `
                     <div class="field-help">
@@ -8931,8 +9008,10 @@ def get_main_html():
                         service principal <code>CREATE SECRET</code> on the schema.
                     </div>`;
             }
-            const hint = bothSet ? 'Set — enter a new value to replace it.' : '';
+            const hint = credsSet ? 'Set — enter a new value to replace it.' : '';
+            const sc = creds.method === 'service-credential';
             return `
+                ${authMethodField('cred', creds.service_credential_available, creds.method)}
                 <div class="field">
                     <span class="field-label">Client ID</span>
                     <div class="input-group">
@@ -8944,6 +9023,7 @@ def get_main_html():
                         </button>
                     </div>
                 </div>
+                <div id="cred-secret-fields"${sc ? ' hidden' : ''}>
                 <div class="field">
                     <span class="field-label">Client secret</span>
                     <div class="input-group">
@@ -8957,6 +9037,8 @@ def get_main_html():
                     </div>
                     <span class="field-help">Replaced together and verified before storing.</span>
                 </div>
+                </div>
+                ${serviceCredentialFields('cred', creds.cloud, sc, {})}
                 <div class="cred-actions">
                     <span class="savebar-text" id="cred-status"></span>
                     <button class="btn btn-sm btn-ghost" id="cred-save" onclick="saveCredentials()">Update credentials</button>
@@ -8988,7 +9070,17 @@ def get_main_html():
                 }
                 field.value = result.client_id || '';
                 field.type = 'text';
-                status.textContent = 'Showing the stored client ID.';
+                const stored = result.service_credential;
+                if (stored) {
+                    const fill = (id, value) => { const el = document.getElementById(id); if (el) el.value = value || ''; };
+                    fill('cred-sc-name', stored.name);
+                    fill('cred-sc-sa', stored.id_token_service_account);
+                    fill('cred-sc-tenant', stored.entra_tenant_id);
+                    fill('cred-sc-entra-app', stored.entra_client_id);
+                    fill('cred-sc-audience', stored.entra_audience);
+                }
+                status.textContent = stored ? 'Showing the stored client ID and service credential.'
+                                            : 'Showing the stored client ID.';
                 status.className = 'savebar-text';
             } catch (e) {
                 status.textContent = e.message;
@@ -9028,8 +9120,10 @@ def get_main_html():
             status.className = 'savebar-text';
             status.textContent = '';
 
-            if (!idField.value.trim() || !secretField.value.trim()) {
-                status.textContent = 'Enter both values.';
+            const auth = authPayload('cred');
+            const useSc = auth.method === 'service-credential';
+            if (!idField.value.trim() || (useSc ? !auth.service_credential : !secretField.value.trim())) {
+                status.textContent = useSc ? 'Enter the client ID and the service credential.' : 'Enter both values.';
                 status.className = 'savebar-text is-error';
                 return;
             }
@@ -9039,10 +9133,9 @@ def get_main_html():
                 const result = await fetch('/api/settings/credentials', {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        client_id: idField.value.trim(),
-                        client_secret: secretField.value.trim(),
-                    }),
+                    body: JSON.stringify(useSc
+                        ? Object.assign({ client_id: idField.value.trim() }, auth)
+                        : { client_id: idField.value.trim(), client_secret: secretField.value.trim() }),
                 }).then(r => r.json());
                 if (result.error) {
                     status.textContent = result.error;
@@ -15657,13 +15750,8 @@ def _account_workspace_names():
             return c['names']
     names = {}
     try:
-        account_id = (_app_config.get('account_id') or os.getenv('ACCOUNT_ID') or '').strip()
-        client_id = uc_secret_value(CREDENTIAL_KEYS['client_id'])
-        client_secret = uc_secret_value(CREDENTIAL_KEYS['client_secret'])
-        if account_id and client_id and client_secret:
-            from databricks.sdk import AccountClient
-            ac = AccountClient(host=_account_host(), account_id=account_id,
-                               client_id=client_id, client_secret=client_secret)
+        ac = _account_client()
+        if ac is not None:
             for w in ac.workspaces.list():
                 wid = getattr(w, 'workspace_id', None)
                 wname = getattr(w, 'workspace_name', None)
@@ -16067,7 +16155,183 @@ def api_settings_update():
 CREDENTIAL_KEYS = {
     'client_id': 'client-id',
     'client_secret': 'client-secret',
+    # Set instead of client-secret when SAT signs in through a Unity Catalog service
+    # credential, with no secret (see account_auth.py). The value is not secret --
+    # the credential's name and identifiers, as JSON -- but it is stored beside
+    # client-id so the jobs read it at run time exactly like the other credentials.
+    'service_credential': 'service-credential',
 }
+
+# How the account service principal signs in: with its Databricks OAuth secret, or
+# through a Unity Catalog service credential (Azure and GCP).
+AUTH_OAUTH_SECRET = 'oauth-secret'
+AUTH_SERVICE_CREDENTIAL = 'service-credential'
+
+
+def _cloud():
+    """'azure', 'gcp' or 'aws', from this workspace's host."""
+    host = (os.getenv('DATABRICKS_HOST') or '').lower()
+    if 'azuredatabricks' in host:
+        return 'azure'
+    if 'gcp.databricks' in host:
+        return 'gcp'
+    return 'aws'
+
+
+def _service_credential_available():
+    return _cloud() in ('azure', 'gcp')
+
+
+def _workspace_url():
+    host = (os.getenv('DATABRICKS_HOST') or '').strip().rstrip('/')
+    if host and not host.startswith('http'):
+        host = f'https://{host}'
+    return host
+
+
+def uc_secret_delete(key, client=None):
+    """Delete a UC secret in the current schema. True if it existed."""
+    from databricks.sdk.errors import NotFound
+    if not is_configured():
+        return False
+    client = client or _config_client()
+    try:
+        client.secrets_uc.delete_secret(full_name=_uc_full_name(key))
+        return True
+    except NotFound:
+        return False
+
+
+def _account_credentials_present(client=None):
+    """Whether a client ID and a way to sign in (secret or service credential)
+    are stored."""
+    client = client or _config_client()
+    return (uc_secret_present(CREDENTIAL_KEYS['client_id'], client=client)
+            and (uc_secret_present(CREDENTIAL_KEYS['service_credential'], client=client)
+                 or uc_secret_present(CREDENTIAL_KEYS['client_secret'], client=client)))
+
+
+def _stored_auth_method(client=None):
+    """AUTH_SERVICE_CREDENTIAL, AUTH_OAUTH_SECRET, or None when nothing is stored.
+    A stored service credential takes precedence, as it does in the jobs."""
+    client = client or _config_client()
+    if uc_secret_present(CREDENTIAL_KEYS['service_credential'], client=client):
+        return AUTH_SERVICE_CREDENTIAL
+    if uc_secret_present(CREDENTIAL_KEYS['client_secret'], client=client):
+        return AUTH_OAUTH_SECRET
+    return None
+
+
+_account_auth_cache = {'key': None, 'auth': None}
+_account_auth_lock = threading.Lock()
+
+
+def _account_auth(client=None):
+    """How SAT signs in to the account API, from the stored credentials, or None
+    when they are not set. Cached per stored value, so the tokens it mints are
+    reused across requests."""
+    import account_auth
+    account_id = (_app_config.get('account_id') or os.getenv('ACCOUNT_ID') or '').strip()
+    if not (account_id and is_configured()):
+        return None
+    client = client or _config_client()
+    stored = {key: uc_secret_value(key, client=client)
+              for key in (CREDENTIAL_KEYS['client_id'], CREDENTIAL_KEYS['service_credential'])}
+    if not stored[CREDENTIAL_KEYS['service_credential']]:
+        stored[CREDENTIAL_KEYS['client_secret']] = uc_secret_value(
+            CREDENTIAL_KEYS['client_secret'], client=client)
+    cache_key = (_cloud(), _account_host(), account_id, tuple(sorted(stored.items())))
+    with _account_auth_lock:
+        if _account_auth_cache['key'] == cache_key:
+            return _account_auth_cache['auth']
+    sp = _sp_workspace_client()
+    auth = account_auth.from_settings(
+        cloud=_cloud(), account_host=_account_host(), account_id=account_id,
+        read=stored.get, workspace_host=_workspace_url(),
+        workspace_headers=sp.config.authenticate)
+    with _account_auth_lock:
+        _account_auth_cache.update({'key': cache_key, 'auth': auth})
+    return auth
+
+
+def _account_client():
+    """A databricks.sdk AccountClient signed in as SAT's account service
+    principal, or None when the account credentials are not set."""
+    auth = _account_auth()
+    return auth.account_client() if auth is not None else None
+
+
+def _service_credential_settings(payload):
+    """(ServiceCredentialSettings, None) from a request payload, or (None, error)."""
+    import account_auth
+    settings = account_auth.ServiceCredentialSettings(
+        name=(payload.get('service_credential') or '').strip(),
+        id_token_service_account=(payload.get('id_token_service_account') or '').strip(),
+        entra_tenant_id=(payload.get('entra_tenant_id') or '').strip(),
+        entra_client_id=(payload.get('entra_client_id') or '').strip(),
+        entra_audience=(payload.get('entra_audience') or '').strip())
+    try:
+        settings.validate(_cloud())
+    except account_auth.AccountAuthError as exc:
+        return None, str(exc)
+    return settings, None
+
+
+def _verify_service_credential(client_id, settings, account_id):
+    """Sign in through the service credential and read SCIM Me in this
+    workspace as the result. Returns an error string, or None on success -- so a
+    missing grant or trust is caught here, with the claims to fix it, rather than
+    in a job log hours later."""
+    import account_auth
+    import requests
+    if not (account_id or '').strip():
+        return ('Enter the Account ID. Signing in with a service credential goes '
+                'through the account.')
+    host = _workspace_url()
+    if not host:
+        return None  # cannot verify without a host; store and let the job surface it
+    try:
+        auth = account_auth.AccountAuth(
+            cloud=_cloud(), account_host=_account_host(), account_id=account_id,
+            client_id=client_id, service_credential=settings, workspace_host=host,
+            workspace_headers=_sp_workspace_client().config.authenticate)
+        token = auth.workspace_token(host)
+    except account_auth.AccountAuthError as exc:
+        return str(exc)
+    except Exception as exc:  # noqa: BLE001
+        return f'Signing in with the service credential failed: {str(exc)[:200]}'
+    try:
+        response = requests.get(f'{host}/api/2.0/preview/scim/v2/Me', timeout=30,
+                                headers={'Authorization': f'Bearer {token}'})
+    except Exception as exc:  # noqa: BLE001
+        return f'Could not call this workspace with the new token: {str(exc)[:160]}'
+    if response.status_code != 200:
+        return (f'The service credential signed in, but this workspace refused the token '
+                f'(HTTP {response.status_code}). Add the service principal {client_id} to '
+                f'this workspace.')
+    me = response.json() or {}
+    who = str(me.get('applicationId') or me.get('userName') or '').strip()
+    if who and who.lower() != client_id.lower():
+        return (f'The service credential signs in as {who}, not as {client_id}. Enter '
+                f'{who} as the client ID, or fix the trust so it maps to {client_id}.')
+    return None
+
+
+def _store_account_credentials(client_id, client_secret=None, service_credential=None):
+    """Write the account credentials for one sign-in method and remove the other
+    method's secret, so a replaced OAuth secret does not linger in the schema."""
+    uc_secret_put(CREDENTIAL_KEYS['client_id'], client_id, comment='SAT account API client id')
+    if service_credential is not None:
+        uc_secret_put(CREDENTIAL_KEYS['service_credential'], service_credential.dumps(),
+                      comment='SAT account API service credential (no secret)')
+        uc_secret_delete(CREDENTIAL_KEYS['client_secret'])
+    else:
+        uc_secret_put(CREDENTIAL_KEYS['client_secret'], client_secret,
+                      comment='SAT account API secret')
+        # A stored service credential would take precedence over the new secret.
+        uc_secret_delete(CREDENTIAL_KEYS['service_credential'])
+    with _account_auth_lock:
+        _account_auth_cache.update({'key': None, 'auth': None})
 
 
 def _verify_account_credentials(client_id, client_secret):
@@ -16102,13 +16366,17 @@ def _verify_account_credentials(client_id, client_secret):
 
 def _credential_status():
     """Whether each credential is stored. Values are never returned."""
+    base = {'cloud': _cloud(), 'service_credential_available': _service_credential_available()}
     if not is_configured():
-        return {'present': {'client_id': False, 'client_secret': False},
-                'writable': False, 'configured': False}
+        return {**base, 'present': {field: False for field in CREDENTIAL_KEYS},
+                'method': None, 'writable': False, 'configured': False}
     client = _config_client()
     present = {field: uc_secret_present(key, client=client)
                for field, key in CREDENTIAL_KEYS.items()}
-    return {'present': present, 'writable': True, 'configured': True}
+    method = (AUTH_SERVICE_CREDENTIAL if present['service_credential']
+              else AUTH_OAUTH_SECRET if present['client_secret'] else None)
+    return {**base, 'present': present, 'method': method, 'writable': True,
+            'configured': True}
 
 
 @app.route('/api/settings/credentials')
@@ -16122,30 +16390,43 @@ def api_settings_credentials():
 
 @app.route('/api/settings/credentials/reveal', methods=['POST'])
 def api_settings_credentials_reveal():
-    """Return the stored client ID, but never the secret.
+    """Return the stored client ID and service credential settings, but never the
+    secret.
 
     The ID is an identifier, useful for confirming which service principal is
-    configured. The secret is withheld: the app is reachable by anyone who can open
-    it, so returning it would make app access equivalent to credential access. The
-    eye control on the secret field reveals only what the operator has just typed.
+    configured, and the service credential settings are names and identifiers. The
+    secret is withheld: the app is reachable by anyone who can open it, so returning
+    it would make app access equivalent to credential access. The eye control on the
+    secret field reveals only what the operator has just typed.
     """
+    import account_auth
+    from dataclasses import asdict
     if not is_configured():
         return jsonify({'error': 'Finish setup before reading credentials.'}), 409
     try:
         value = uc_secret_value(CREDENTIAL_KEYS['client_id'])
+        stored = uc_secret_value(CREDENTIAL_KEYS['service_credential'])
     except Exception as exc:  # noqa: BLE001
         return jsonify({'error': f'Could not read the stored client ID: {str(exc)[:180]}'}), 500
+    settings = None
+    if stored:
+        try:
+            settings = asdict(account_auth.ServiceCredentialSettings.parse(stored))
+        except account_auth.AccountAuthError:
+            settings = None
     logger.info('stored client id revealed to %s', _assistant_user())
-    return jsonify({'client_id': value or ''})
+    return jsonify({'client_id': value or '', 'service_credential': settings})
 
 
 @app.route('/api/settings/credentials', methods=['PUT'])
 def api_settings_credentials_update():
     """Store account API credentials as UC secrets.
 
-    Both values are replaced together: a client id paired with a stale secret
-    fails at the next collection run, so a partial update is refused. The pair is
-    verified against the workspace before being written.
+    The client ID and its sign-in (an OAuth secret, or a Unity Catalog service
+    credential with ``method: service-credential``) are replaced together: a client
+    id paired with a stale secret fails at the next collection run, so a partial
+    update is refused. The pair is verified against the workspace before being
+    written, and switching methods removes the other method's stored value.
     """
     if not is_configured():
         return jsonify({'error': 'Finish setup before storing credentials.'}), 409
@@ -16153,6 +16434,27 @@ def api_settings_credentials_update():
     payload = request.get_json(silent=True) or {}
     client_id = (payload.get('client_id') or '').strip()
     client_secret = (payload.get('client_secret') or '').strip()
+
+    if (payload.get('method') or AUTH_OAUTH_SECRET) == AUTH_SERVICE_CREDENTIAL:
+        if not _service_credential_available():
+            return jsonify({'error': 'Signing in with a service credential is available on '
+                                     'Azure and GCP. On AWS, use an OAuth secret.'}), 400
+        if not client_id or len(client_id) > 256:
+            return jsonify({'error': 'Enter the service principal\'s client ID.'}), 400
+        settings, error = _service_credential_settings(payload)
+        if error:
+            return jsonify({'error': error}), 400
+        account_id = (_app_config.get('account_id') or os.getenv('ACCOUNT_ID') or '').strip()
+        verify_error = _verify_service_credential(client_id, settings, account_id)
+        if verify_error:
+            return jsonify({'error': verify_error}), 400
+        try:
+            _store_account_credentials(client_id, service_credential=settings)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception('writing credentials failed')
+            return _credential_write_error(exc)
+        logger.info('account credentials (service credential) updated by %s', _assistant_user())
+        return jsonify({'saved': True, 'method': AUTH_SERVICE_CREDENTIAL})
 
     if not client_id or not client_secret:
         return jsonify({
@@ -16167,21 +16469,24 @@ def api_settings_credentials_update():
         return jsonify({'error': verify_error}), 400
 
     try:
-        uc_secret_put('client-id', client_id, comment='SAT account API client id')
-        uc_secret_put('client-secret', client_secret, comment='SAT account API secret')
+        _store_account_credentials(client_id, client_secret=client_secret)
     except Exception as exc:  # noqa: BLE001
         logger.exception('writing credentials failed')
-        message = str(exc)
-        if 'PERMISSION' in message.upper() or 'does not have' in message:
-            return jsonify({
-                'error': f'This app cannot write secrets in {CATALOG}.{SCHEMA}. Its '
-                         f'service principal needs CREATE SECRET on the schema (it '
-                         f'gets this by owning the schema it created at setup).'
-            }), 403
-        return jsonify({'error': f'Could not store the credentials: {message[:200]}'}), 500
+        return _credential_write_error(exc)
 
     logger.info('account credentials updated by %s', _assistant_user())
-    return jsonify({'saved': True})
+    return jsonify({'saved': True, 'method': AUTH_OAUTH_SECRET})
+
+
+def _credential_write_error(exc):
+    message = str(exc)
+    if 'PERMISSION' in message.upper() or 'does not have' in message:
+        return jsonify({
+            'error': f'This app cannot write secrets in {CATALOG}.{SCHEMA}. Its '
+                     f'service principal needs CREATE SECRET on the schema (it '
+                     f'gets this by owning the schema it created at setup).'
+        }), 403
+    return jsonify({'error': f'Could not store the credentials: {message[:200]}'}), 500
 
 
 # --- First-run setup endpoints ---------------------------------------------
@@ -16190,9 +16495,11 @@ def api_setup_status():
     """Whether the app still needs first-run setup. Drives the welcome gate."""
     configured = is_configured()
     has_credentials = False
+    auth_method = None
     if configured:
         try:
-            has_credentials = uc_secret_present('client-secret')
+            auth_method = _stored_auth_method()
+            has_credentials = bool(auth_method) and uc_secret_present(CREDENTIAL_KEYS['client_id'])
         except Exception:  # noqa: BLE001
             has_credentials = False
     return jsonify({
@@ -16204,6 +16511,8 @@ def api_setup_status():
         'warehouse_id': os.getenv('WAREHOUSE_ID') or os.getenv('DATABRICKS_WAREHOUSE_ID') or '',
         'account_id': _app_config.get('account_id') or '',
         'has_credentials': has_credentials,
+        'auth_method': auth_method,
+        'cloud': _cloud(),
         'assistant_disabled': bool(_app_config.get('assistant_disabled')),
         'scan_scope': _app_config.get('scan_scope') or 'current',
         'job_compute': _app_config.get('job_compute') or 'serverless',
@@ -16271,7 +16580,7 @@ def api_setup_requirements():
     acct_id = (_app_config.get('account_id') or '').strip()
     has_creds = False
     try:
-        has_creds = uc_secret_present('client-secret') and uc_secret_present('client-id')
+        has_creds = _account_credentials_present()
     except Exception:  # noqa: BLE001
         has_creds = False
     add('Account credentials', bool(acct_id and has_creds),
@@ -16287,15 +16596,21 @@ def api_setup_requirements():
     if acct_id and has_creds:
         try:
             cid = uc_secret_value('client-id')
-            csec = uc_secret_value('client-secret')
-            err = _verify_account_credentials(cid, csec)
+            stored_sc = uc_secret_value(CREDENTIAL_KEYS['service_credential'])
+            if stored_sc:
+                import account_auth
+                err = _verify_service_credential(
+                    cid, account_auth.ServiceCredentialSettings.parse(stored_sc), acct_id)
+            else:
+                err = _verify_account_credentials(cid, uc_secret_value('client-secret'))
             add('Account admin role', not err,
                 'The account-credential service principal authenticates to the account.' if not err
                 else f'Account authentication failed: {err}',
-                'Grant the service principal whose client ID and secret you entered '
-                'the Account Admin role (Account console -> User management -> '
-                'Service principals -> that principal -> Roles -> Account admin). '
-                'It can be this app\'s service principal or any other service principal.',
+                'Grant the service principal whose client ID you entered the Account '
+                'Admin role (Account console -> User management -> Service principals '
+                '-> that principal -> Roles -> Account admin). It can be this app\'s '
+                'service principal or any other service principal. With a service '
+                'credential, the error above names the grant or trust to fix.',
                 optional=True)
         except Exception as exc:  # noqa: BLE001
             add('Account admin role', False, f'Could not verify: {str(exc)[:140]}',
@@ -16320,7 +16635,7 @@ def api_scope():
 
     account_id = (_app_config.get('account_id') or '').strip()
     try:
-        creds_present = uc_secret_present('client-id') and uc_secret_present('client-secret')
+        creds_present = _account_credentials_present()
     except Exception:  # noqa: BLE001
         creds_present = False
     account_configured = bool(account_id and creds_present)
@@ -16398,7 +16713,8 @@ def api_scope():
         'principal with the Account admin role (the app\'s own service principal, '
         'or any other one you choose). To enable it: in the account console grant '
         'that service principal the "Account admin" role, then in Settings → Re-run '
-        'setup add the Account ID and that service principal\'s OAuth client ID + secret.')
+        'setup add the Account ID and that service principal\'s OAuth client ID + secret '
+        '(on Azure and GCP, a Unity Catalog service credential can replace the secret).')
     disable_account = (
         'To turn account-wide scanning off, remove the account credentials in '
         'Settings → Re-run setup (leave Account ID / client ID / secret blank). '
@@ -16473,6 +16789,10 @@ def api_setup_options():
         # So the compute picker can disable Classic when this workspace can't run
         # it (the SP lacks allow-cluster-create, e.g. serverless-only).
         'classic_available': _classic_compute_available(client),
+        # So the credentials step offers the service-credential sign-in where it
+        # works (Azure and GCP), with the GCP-only field.
+        'cloud': _cloud(),
+        'service_credential_available': _service_credential_available(),
     })
 
 
@@ -16507,13 +16827,32 @@ def api_setup_complete():
         return jsonify({'error': 'Schema name may use only letters, numbers and underscores.'}), 400
     # Credentials are optional here (workspace-only installs skip them), but if one
     # is given the other must be too, and the pair is verified before anything is
-    # written.
-    if bool(client_id) != bool(client_secret):
-        return jsonify({'error': 'Enter both the client ID and secret, or neither.'}), 400
-    if client_id and client_secret:
-        verify_error = _verify_account_credentials(client_id, client_secret)
-        if verify_error:
-            return jsonify({'error': verify_error}), 400
+    # written. The sign-in is the OAuth secret, or a Unity Catalog service
+    # credential (auth_method 'service-credential', no secret).
+    service_credential = None
+    if (payload.get('auth_method') or AUTH_OAUTH_SECRET) == AUTH_SERVICE_CREDENTIAL:
+        if not _service_credential_available():
+            return jsonify({'error': 'Signing in with a service credential is available on '
+                                     'Azure and GCP. On AWS, use an OAuth secret.'}), 400
+        if bool(client_id) != bool((payload.get('service_credential') or '').strip()):
+            return jsonify({'error': 'Enter both the client ID and the service credential, '
+                                     'or neither.'}), 400
+        if client_id:
+            service_credential, error = _service_credential_settings(payload)
+            if error:
+                return jsonify({'error': error}), 400
+            verify_error = _verify_service_credential(
+                client_id, service_credential, account_id or _app_config.get('account_id', ''))
+            if verify_error:
+                return jsonify({'error': verify_error}), 400
+        client_secret = ''
+    else:
+        if bool(client_id) != bool(client_secret):
+            return jsonify({'error': 'Enter both the client ID and secret, or neither.'}), 400
+        if client_id and client_secret:
+            verify_error = _verify_account_credentials(client_id, client_secret)
+            if verify_error:
+                return jsonify({'error': verify_error}), 400
 
     try:
         client = _sp_workspace_client()
@@ -16569,10 +16908,10 @@ def api_setup_complete():
         except Exception:  # noqa: BLE001
             logger.warning('genie space auto-provision skipped', exc_info=True)
 
-    if client_id and client_secret:
+    if client_id and (client_secret or service_credential is not None):
         try:
-            uc_secret_put('client-id', client_id, comment='SAT account API client id')
-            uc_secret_put('client-secret', client_secret, comment='SAT account API secret')
+            _store_account_credentials(client_id, client_secret=client_secret or None,
+                                       service_credential=service_credential)
         except Exception as exc:  # noqa: BLE001
             logger.exception('setup credential write failed')
             return jsonify({
@@ -17016,13 +17355,8 @@ def _caller_is_admin():
     # only possible when account credentials are configured.
     if '@' in email:
         try:
-            account_id = (_app_config.get('account_id') or os.getenv('ACCOUNT_ID') or '').strip()
-            client_id = uc_secret_value(CREDENTIAL_KEYS['client_id'])
-            client_secret = uc_secret_value(CREDENTIAL_KEYS['client_secret'])
-            if account_id and client_id and client_secret:
-                from databricks.sdk import AccountClient
-                ac = AccountClient(host=_account_host(), account_id=account_id,
-                                   client_id=client_id, client_secret=client_secret)
+            ac = _account_client()
+            if ac is not None:
                 for u in ac.users.list(filter=f'userName eq "{email}"'):
                     full = ac.users.get(u.id)
                     roles = [str(getattr(r, 'value', '') or '') for r in (full.roles or [])]
@@ -18080,11 +18414,11 @@ def _resync_jobs_on_schema_change(previous_schema):
         return {'error': str(exc)[:220]}
 
 
-# Account-credential secrets the jobs read from the results schema. All clouds
-# use Databricks OAuth (client-id / client-secret) -- there is no Microsoft Entra
-# tenant or Azure subscription secret. Copying a key that does not exist is a
-# harmless no-op.
-_MIGRATABLE_SECRET_KEYS = ('client-id', 'client-secret')
+# Account-credential secrets the jobs read from the results schema: the client ID
+# with either its Databricks OAuth secret or the service credential SAT signs in
+# with. There is no Microsoft Entra tenant or Azure subscription secret. Copying a
+# key that does not exist is a harmless no-op.
+_MIGRATABLE_SECRET_KEYS = ('client-id', 'client-secret', 'service-credential')
 
 
 def _migrate_account_secrets(previous_schema):
@@ -18401,23 +18735,20 @@ def _sync_account_workspaces():
     """
     import concurrent.futures
 
-    account_id = (_app_config.get('account_id') or os.getenv('ACCOUNT_ID') or '').strip()
-    client_id = uc_secret_value(CREDENTIAL_KEYS['client_id'])
-    client_secret = uc_secret_value(CREDENTIAL_KEYS['client_secret'])
-    if not (account_id and client_id and client_secret):
+    auth = _account_auth()
+    if auth is None:
         raise ValueError(
             "Account credentials are not set. Add the Account ID and the service "
-            "principal's client ID + secret in Settings -> Account credentials, then sync.")
+            "principal's client ID with its secret or service credential in Settings -> "
+            "Account credentials, then sync.")
     warehouse_id = os.getenv('WAREHOUSE_ID') or os.getenv('DATABRICKS_WAREHOUSE_ID')
     if not warehouse_id:
         raise ValueError("No SQL warehouse is configured yet; complete first-run setup.")
 
-    from databricks.sdk import AccountClient
-    ac = AccountClient(host=_account_host(), account_id=account_id,
-                       client_id=client_id, client_secret=client_secret)
+    ac = auth.account_client()
 
     this_ws = (os.getenv('WORKSPACE_ID') or '').strip()
-    sat_client_id = (client_id or '').lower()
+    sat_client_id = auth.client_id.lower()
 
     def _sp_is_workspace_admin(ws_id):
         """True / False if determinable, None if the assignment listing failed."""
@@ -18581,14 +18912,10 @@ def _workspace_compute_mode():
     service principal lacks it even in a classic-capable (HYBRID) workspace."""
     try:
         account_id = (_app_config.get('account_id') or os.getenv('ACCOUNT_ID') or '').strip()
-        client_id = uc_secret_value(CREDENTIAL_KEYS['client_id'])
-        client_secret = uc_secret_value(CREDENTIAL_KEYS['client_secret'])
         this_ws = (os.getenv('WORKSPACE_ID') or '').strip()
-        if not (account_id and client_id and client_secret and this_ws):
+        ac = _account_client() if this_ws else None
+        if ac is None:
             return None
-        from databricks.sdk import AccountClient
-        ac = AccountClient(host=_account_host(), account_id=account_id,
-                           client_id=client_id, client_secret=client_secret)
         # Raw call so the field is read regardless of the installed SDK version.
         resp = ac.api_client.do(
             'GET', f'/api/2.0/accounts/{account_id}/workspaces/{this_ws}')

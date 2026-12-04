@@ -300,6 +300,9 @@ def _sat_cred(key):
 
 _SCAN_CLIENT_ID = _sat_cred("client-id")
 _SCAN_CLIENT_SECRET = _sat_cred(json_.get("client_secret_key", "client-secret"))
+# Set instead of the secret when SAT signs in through a Unity Catalog service
+# credential (no secret); SatDBClient then uses core/account_auth.py.
+_SCAN_SERVICE_CREDENTIAL = _sat_cred("service-credential")
 
 
 def _workspace_reachable(wsrow):
@@ -311,7 +314,7 @@ def _workspace_reachable(wsrow):
     soft-skip the permissions collector uses."""
     if str(wsrow.workspace_id) == str(current_workspace):
         return True
-    if not (_SCAN_CLIENT_ID and _SCAN_CLIENT_SECRET):
+    if not (_SCAN_CLIENT_ID and (_SCAN_CLIENT_SECRET or _SCAN_SERVICE_CREDENTIAL)):
         loggr.info("No account SP credentials set; cannot reach remote workspace %s — skipping.",
                    wsrow.workspace_id)
         return False
@@ -323,6 +326,7 @@ def _workspace_reachable(wsrow):
         "cloud_type": getCloudType(hostname),
         "client_id": _SCAN_CLIENT_ID,
         "client_secret": _SCAN_CLIENT_SECRET,
+        "service_credential": _SCAN_SERVICE_CREDENTIAL,
     })
     try:
         from core.dbclient import SatDBClient
