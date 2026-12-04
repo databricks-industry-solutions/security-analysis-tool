@@ -40,7 +40,9 @@ python setup.py sdist bdist_wheel
 cp dist/dbl_sat_sdk-<version>-py3-none-any.whl ../../lib/
 ```
 
-**CRITICAL:** after copying a new wheel to `lib/`, update `SDK_VERSION` in `notebooks/Includes/install_sat_sdk.py` to match (currently `0.1.54`). A mismatch makes every notebook fail at install.
+**CRITICAL:** after copying a new wheel to `lib/`, update `SDK_VERSION` in `notebooks/Includes/install_sat_sdk.py` to match (currently `0.1.55`). A mismatch makes every notebook fail at install.
+
+`core/account_auth.py` is also shipped to the app as `app/security-analysis-tool/account_auth.py`. Copy it there whenever it changes; `tests/test_account_auth.py` fails if the two differ.
 
 ### App asset bundle
 
@@ -98,6 +100,8 @@ Both installers **deploy the app only** and grant it the SQL warehouse; the app 
 ### Authentication
 
 The collection notebooks authenticate to the Databricks REST APIs as the account service principal (`client-id`/`client-secret` read from UC secrets), using **Databricks OAuth (M2M) on every cloud** — account token from `{accounts-host}/oidc/accounts/{account_id}/v1/token`, workspace token from `{host}/oidc/v1/token`. There is **no Microsoft Entra / MSAL path and no Azure tenant or subscription**: SAT reads only the Databricks account and workspace APIs (no Azure Resource Manager calls). On Azure the service principal therefore needs a **Databricks OAuth secret** (generated in the account console), not an Azure AD app client secret. Both `SatDBClient` (the wheel) and the notebook-level `AccountClient`/`WorkspaceClient` (`auth_type="oauth-m2m"`) use this. On serverless compute, collection scope defaults to the current workspace.
+
+**Secret-less sign-in (Azure and GCP).** Instead of `client-secret`, a `service-credential` UC secret (JSON: the Unity Catalog service credential's name plus route fields, not secret) makes SAT sign in through that service credential. `core/account_auth.py` (`AccountAuth`) implements both methods: it calls `/api/2.1/unity-catalog/temporary-service-credentials` as the current identity, then exchanges the cloud token at the Databricks token endpoints (RFC 8693) under a federation policy on the SAT service principal: on Azure the managed identity's Entra token for `api://AzureADTokenExchange` (the service credential cannot issue one for Azure Databricks itself), on GCP a Google ID token it mints (`iamcredentials` `generateIdToken`). An optional Entra hop (`entra_tenant_id`) presents the cloud token as an app registration's federated credential first; on Azure that app registration's Entra token for Azure Databricks is then used directly. A stored service credential takes precedence over a stored secret; switching methods in the app deletes the other one. The app ships a byte-identical copy as `app/security-analysis-tool/account_auth.py`; `tests/test_account_auth.py` fails if they differ. Not available on AWS.
 
 ## Code Patterns
 
@@ -205,8 +209,10 @@ This gives users complete visibility into what changed and whether they need to 
 
 ### Azure
 - Databricks OAuth service principal with `client_id`/`client_secret` — a **Databricks OAuth secret** generated in the account console, **not** an Azure AD app secret. No `tenant_id`, `subscription_id`, MSAL, or Azure Management API (SAT makes no ARM calls).
+- Or no secret: a Unity Catalog service credential's managed identity token, exchanged under a federation policy on the SAT service principal, or used to sign an Entra app registration in through a federated credential (`service-credential` UC secret, see Authentication).
 - Accounts URL: `https://accounts.azuredatabricks.{domain}`
 
 ### GCP
 - Service principal with client ID/secret.
+- Or no secret: a Unity Catalog service credential mints a Google ID token for a customer service account, exchanged under a federation policy (`service-credential` UC secret, see Authentication).
 - Accounts URL: `https://accounts.gcp.databricks.{domain}`

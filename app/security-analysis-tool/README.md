@@ -74,6 +74,12 @@ Catalog secrets** in the results schema (`{catalog}.{schema}.<key>`). The app
 writes them from the Settings screen and the collection jobs read them from the
 same location. SAT no longer uses a `sat_scope` secret scope.
 
+On Azure and GCP the service principal can sign in through a Unity Catalog service
+credential instead of a secret: `service-credential` replaces `client-secret`, and
+`account_auth.py` (a copy of the wheel's `core/account_auth.py`) gets a
+short-lived token from it. The app's service principal needs `ACCESS` on the
+service credential.
+
 The secret value is never returned to the browser; Settings can reveal the stored
 client ID (an identifier) but never the secret.
 

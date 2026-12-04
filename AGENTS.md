@@ -139,7 +139,7 @@ from another feature branch. Name them descriptively (`SFE-XXXX_feature_name`,
 ### 6. SDK version sync
 
 The wheel in `lib/` and `SDK_VERSION` in `notebooks/Includes/install_sat_sdk.py`
-must match `src/securityanalysistoolproject/setup.py` (currently `0.1.54`). A
+must match `src/securityanalysistoolproject/setup.py` (currently `0.1.55`). A
 mismatch makes every notebook fail at install time.
 
 ## Code patterns
@@ -155,6 +155,12 @@ mismatch makes every notebook fail at install time.
   no Azure tenant/subscription**; on Azure the service principal uses a **Databricks
   OAuth secret**, not an Azure AD client secret. SAT makes no cloud-provider (ARM)
   calls.
+- **Secret-less sign-in (Azure, GCP):** a `service-credential` UC secret replaces
+  `client-secret`. `core/account_auth.py` gets a token from that Unity Catalog
+  service credential and exchanges it under a federation policy on the SAT service
+  principal, optionally through an Entra app registration's federated credential
+  (whose Entra token Azure accepts directly). The app carries a byte-identical copy at
+  `app/security-analysis-tool/account_auth.py`; keep them in sync (a test checks).
 - **Credentials** are **Unity Catalog secrets** in the results schema
   (`{catalog}.{schema}.<key>`) — there is no `sat_scope` or any other secret scope.
   Notebooks read them via `_sat_cred` / `_bh_cred`. Jobs that read UC secrets run on

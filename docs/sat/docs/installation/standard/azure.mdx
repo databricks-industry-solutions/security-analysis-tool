@@ -70,6 +70,10 @@ SAT authenticates with **Databricks OAuth**, the same way it does on AWS and GCP
 
 ## Step 2: Create a Databricks OAuth Secret
 
+<Admonition type="tip" title="No secret">
+SAT can also sign in through a Unity Catalog service credential, with no secret. Then skip this step and follow [Sign in without a secret](../secretless.mdx).
+</Admonition>
+
 <AccordionItem question="How to create the OAuth secret">
 
 **In the Databricks Account Console:**

@@ -97,6 +97,13 @@ def _sat_cred(key):
         return ""
 CLIENT_ID     = _sat_cred("client-id")
 CLIENT_SECRET = _sat_cred("client-secret")
+# With a Unity Catalog service credential stored, SAT signs in with no secret
+# (core/account_auth.py); the client secret is then not used.
+from core.account_auth import from_settings as _account_auth_from_settings
+ACCOUNT_AUTH = (_account_auth_from_settings(
+    cloud=cloud_type, account_host=ACCOUNTS_HOST, account_id=ACCOUNT_ID,
+    read=_sat_cred, proxies=json_.get("proxies", {}))
+    if _sat_cred("service-credential") else None)
 
 DENYLIST_CANDIDATES_TABLE = f"{CATALOG}.{SCHEMA}.brickhound_denylist_candidates"
 print(f"Accounts host: {ACCOUNTS_HOST}")
@@ -114,6 +121,8 @@ from pyspark.sql import functions as F
 
 
 def mint_account_token() -> str:
+    if ACCOUNT_AUTH is not None:
+        return ACCOUNT_AUTH.account_token()
     # Account-level scans need an Account ID and account-admin SP credentials;
     # fail with a clear message rather than a cryptic error deep in the auth call.
     if not ACCOUNT_ID or not CLIENT_ID or not CLIENT_SECRET:

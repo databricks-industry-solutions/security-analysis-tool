@@ -1,6 +1,20 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [1.1.0]
+
+### Added
+
+- **Sign in without a secret (Azure and GCP)** — the account service principal can
+  sign in through a Unity Catalog service credential instead of a Databricks OAuth
+  secret. The app's service principal gets a short-lived cloud token from the
+  service credential on every run: on Azure a Microsoft Entra ID token of its
+  managed identity, on GCP a Google ID token. Databricks exchanges it under a
+  federation policy on the service principal. Either cloud can also go through a
+  Microsoft Entra ID app registration with a federated credential. Choose it in **Settings → Account
+  credentials**; SAT verifies the sign-in before storing it and deletes the stored
+  OAuth secret. See *Sign in without a secret* in the installation docs.
+
 ## [1.0.0]
 
 The first fully **app-based** release of SAT. SAT is now a single Databricks App
